@@ -25,6 +25,8 @@ const Middlewares = {
 
 	HotReload: require("./hot-reload"),
 
+	TenantGateway: require("./tenant-gateway"),
+
 	Transmit: {
 		Encryption: require("./transmit/encryption"),
 		Compression: require("./transmit/compression")
