@@ -510,6 +510,82 @@ const utils = {
 	},
 
 	/**
+	 * Clone plain values deeply without touching the source object.
+	 * It keeps function references as-is, but all mutable containers are copied.
+	 *
+	 * @param {any} value
+	 * @returns {any}
+	 */
+	cloneDeep(value) {
+		if (value === null || typeof value !== "object") return value;
+
+		const seen = new WeakMap();
+
+		function clone(item) {
+			if (item === null || typeof item !== "object") return item;
+
+			const cached = seen.get(item);
+			if (cached) return cached;
+
+			if (Array.isArray(item)) {
+				const copy = new Array(item.length);
+				seen.set(item, copy);
+				for (let i = 0; i < item.length; i++) copy[i] = clone(item[i]);
+				return copy;
+			}
+
+			if (item instanceof Date) {
+				const copy = new Date(item.getTime());
+				seen.set(item, copy);
+				return copy;
+			}
+
+			if (item instanceof RegExp) {
+				const copy = new RegExp(item.source, item.flags);
+				seen.set(item, copy);
+				return copy;
+			}
+
+			if (ArrayBuffer.isView(item)) {
+				const copy = new item.constructor(item);
+				seen.set(item, copy);
+				return copy;
+			}
+
+			if (item instanceof ArrayBuffer) {
+				const copy = item.slice(0);
+				seen.set(item, copy);
+				return copy;
+			}
+
+			if (item instanceof Map) {
+				const copy = new Map();
+				seen.set(item, copy);
+				item.forEach((v, k) => copy.set(clone(k), clone(v)));
+				return copy;
+			}
+
+			if (item instanceof Set) {
+				const copy = new Set();
+				seen.set(item, copy);
+				item.forEach(v => copy.add(clone(v)));
+				return copy;
+			}
+
+			const copy = Object.create(Object.getPrototypeOf(item));
+			seen.set(item, copy);
+
+			for (const key of Object.keys(item)) {
+				copy[key] = clone(item[key]);
+			}
+
+			return copy;
+		}
+
+		return clone(value);
+	},
+
+	/**
 	 * Produces a random floating number between the inclusive lower and upper bounds.
 	 *
 	 * @param {Number} a

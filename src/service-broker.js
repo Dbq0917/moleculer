@@ -385,16 +385,18 @@ class ServiceBroker {
 	registerMiddlewares(userMiddlewares) {
 		// Register user middlewares
 		if (Array.isArray(userMiddlewares) && userMiddlewares.length > 0) {
-			_.compact(userMiddlewares).forEach(mw => this.middlewares.add(mw));
+			_.compact(userMiddlewares).forEach(mw =>
+				this.middlewares.add(mw, { internal: false })
+			);
 		}
 
 		if (this.options.internalMiddlewares) {
 			// Register internal middlewares
-			INTERNAL_MIDDLEWARES.forEach(mw => this.middlewares.add(mw));
+			INTERNAL_MIDDLEWARES.forEach(mw => this.middlewares.add(mw, { internal: true }));
 
 			if (this.options.hotReload) {
 				// 14. Hot Reload
-				this.middlewares.add("HotReload");
+				this.middlewares.add("HotReload", { internal: true });
 			}
 		}
 		this.logger.info(`Registered ${this.middlewares.count()} middleware(s).`);

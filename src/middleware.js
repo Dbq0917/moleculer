@@ -9,7 +9,7 @@
 const _ = require("lodash");
 const Middlewares = require("./middlewares");
 const { BrokerOptionsError } = require("./errors");
-const { isObject, isFunction, isString } = require("./utils");
+const { cloneDeep, isObject, isFunction, isString } = require("./utils");
 
 /**
  * Import types
@@ -32,10 +32,30 @@ class MiddlewareHandler {
 		this.registeredHooks = {};
 
 		this.middlewareInterceptors = {};
+
+		this.hookEntries = {};
+		this.userHookMethods = {};
+		this.middlewareIdentity = new Map();
+		this.middlewareObjects = new WeakSet();
+		this.factoryCache = new WeakMap();
+		this.isolatedContexts = new WeakSet();
+		this.hookSequence = 0;
 	}
 
-	add(mw) {
+	/**
+	 * Register a middleware. The same middleware (by object/function identity or
+	 * stable `name`) is registered only once even if it's imported by several modules.
+	 *
+	 * @param {any} mw
+	 * @param {Object=} opts
+	 * @param {Boolean=} opts.internal
+	 * @returns {void}
+	 */
+	add(mw, opts = {}) {
 		if (!mw) return;
+
+		let internal = opts.internal === true;
+		let factoryName = null;
 
 		if (isString(mw)) {
 			const found = _.get(Middlewares, mw);
@@ -44,9 +64,17 @@ class MiddlewareHandler {
 					type: mw
 				});
 			mw = found;
+			internal = true;
 		}
 
-		if (isFunction(mw)) mw = mw.call(this.broker, this.broker);
+		if (isFunction(mw)) {
+			if (this.factoryCache.has(mw)) return;
+
+			factoryName = mw.name || null;
+			const result = mw.call(this.broker, this.broker);
+			this.factoryCache.set(mw, result || null);
+			mw = result;
+		}
 		if (!mw) return;
 
 		if (!isObject(mw))
@@ -55,20 +83,111 @@ class MiddlewareHandler {
 				{ type: typeof mw, value: mw }
 			);
 
+		const middlewareName = isString(mw.name) && mw.name.trim() ? mw.name.trim() : null;
+		const identity = middlewareName ? `name:${middlewareName}` : null;
+		if (this.middlewareObjects.has(mw)) return;
+		if (identity && this.middlewareIdentity.has(identity)) return;
+
+		let addedHooks = 0;
 		Object.keys(mw).forEach(key => {
 			if (isFunction(mw[key])) {
+				const entries = this.hookEntries[key] || (this.hookEntries[key] = []);
+				const rawFn = mw[key];
+				if (entries.some(entry => entry.rawFn === rawFn)) return;
+
 				const handle = isFunction(this.middlewareInterceptors[key])
 					? this.middlewareInterceptors[key](mw[key])
 					: mw[key];
-				if (Array.isArray(this.registeredHooks[key])) {
-					this.registeredHooks[key].push(handle);
-				} else {
-					this.registeredHooks[key] = [handle];
-				}
+				entries.push({
+					rawFn,
+					fn: handle,
+					middleware: mw,
+					name: middlewareName,
+					factoryName,
+					internal,
+					seq: this.hookSequence++,
+					tieBreak: getStableFunctionName(rawFn)
+				});
+				this.userHookMethods[key] = this.userHookMethods[key] || !internal;
+				addedHooks++;
 			}
 		});
 
+		if (Object.keys(mw).some(key => isFunction(mw[key])) && addedHooks === 0) return;
+
+		if (identity) this.middlewareIdentity.set(identity, mw);
+		this.middlewareObjects.add(mw);
+
+		Object.keys(this.hookEntries).forEach(this.rebuildHookOrder, this);
+
 		this.list.push(mw);
+	}
+
+	/**
+	 * Rebuild the public hook list with a deterministic order.
+	 *
+	 * User middleware with `order` or `name` is sorted by that stable key,
+	 * while anonymous middleware keeps its registration order. Built-in
+	 * middleware keeps its predefined internal order.
+	 *
+	 * @param {String} method
+	 * @returns {void}
+	 * @private
+	 */
+	rebuildHookOrder(method) {
+		const entries = this.hookEntries[method];
+		if (!entries) return;
+
+		entries.sort((a, b) => {
+			const ak = getEntryOrderKey(a);
+			const bk = getEntryOrderKey(b);
+			if (ak < bk) return -1;
+			if (ak > bk) return 1;
+			return a.seq - b.seq;
+		});
+
+		this.registeredHooks[method] = entries.map(entry => entry.fn);
+	}
+
+	/**
+	 * Check whether a hook method contains user middleware.
+	 *
+	 * @param {String} method
+	 * @returns {Boolean}
+	 * @private
+	 */
+	hasUserHooks(method) {
+		return this.userHookMethods[method] === true;
+	}
+
+	/**
+	 * Isolate the context params before user middleware can modify them.
+	 *
+	 * @param {Function} handler
+	 * @returns {Function}
+	 * @private
+	 */
+	wrapParamsIsolation(handler) {
+		const isolatedContexts = this.isolatedContexts;
+		const Promise = this.broker.Promise;
+
+		return function isolatedParams(ctx) {
+			if (
+				ctx &&
+				ctx.params !== null &&
+				typeof ctx.params === "object" &&
+				!isolatedContexts.has(ctx)
+			) {
+				isolatedContexts.add(ctx);
+				ctx.params = cloneDeep(ctx.params);
+			}
+
+			try {
+				return handler(ctx);
+			} catch (err) {
+				return Promise.reject(err);
+			}
+		};
 	}
 
 	/**
@@ -85,6 +204,13 @@ class MiddlewareHandler {
 			handler = this.registeredHooks[method].reduce((handler, fn) => {
 				return fn.call(this.broker, handler, def);
 			}, handler);
+		}
+
+		if (
+			(method === "localAction" || method === "remoteAction") &&
+			this.hasUserHooks(method)
+		) {
+			handler = this.wrapParamsIsolation(handler);
 		}
 
 		return handler;
@@ -165,6 +291,51 @@ class MiddlewareHandler {
 }
 
 module.exports = MiddlewareHandler;
+
+/**
+ * Return a stable key for a middleware entry.
+ *
+ * @param {Object} entry
+ * @returns {String}
+ */
+function getEntryOrderKey(entry) {
+	if (entry.internal) {
+		return `2|${String(entry.seq).padStart(10, "0")}`;
+	}
+
+	const order = entry.middleware.order;
+	if (order !== undefined && order !== null && (typeof order === "number" || isString(order))) {
+		const normalizedOrder =
+			typeof order === "number"
+				? order.toFixed(6).padStart(14, "0")
+				: String(order).padStart(14, "0");
+		return `0|${normalizedOrder}|${entry.name || entry.factoryName || ""}|${entry.tieBreak}`;
+	}
+
+	const stableName = entry.name || entry.factoryName;
+	if (stableName) {
+		return `0|${stableName}|${entry.tieBreak}`;
+	}
+
+	return `1|${String(entry.seq).padStart(10, "0")}`;
+}
+
+/**
+ * Create a deterministic tie-breaker from a function source.
+ *
+ * @param {Function} fn
+ * @returns {String}
+ */
+function getStableFunctionName(fn) {
+	if (typeof fn !== "function") return "";
+	const source = Function.prototype.toString.call(fn);
+	let hash = 2166136261;
+	for (let i = 0; i < source.length; i++) {
+		hash ^= source.charCodeAt(i);
+		hash = Math.imul(hash, 16777619);
+	}
+	return (hash >>> 0).toString(36);
+}
 
 /*
 {
